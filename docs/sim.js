@@ -462,13 +462,30 @@
     return [-ux, -uy];
   }
 
+  // Same area the player's camera shows (1150 wide, 16:9), so seeing is mutual.
+  const VIEW_X = 575, VIEW_Y = 330;
+  const inView = (a, b) => Math.abs(b.x - a.x) <= VIEW_X && Math.abs(b.y - a.y) <= VIEW_Y;
+
   function think(world, p, dt) {
     const ai = p.ai, t = world.t, inp = p.input;
     if (!ai.init) { ai.init = 1; ai.strafe = Math.random() < 0.5 ? 1 : -1; ai.next = 0; ai.err = 0; ai.flip = t + 1; ai.side = 1; }
     inp.fire = false;
     const owner = p.isMinion ? world.players.get(p.owner) : null;
-    let tgt = nearestEnemy(world, p, 1300, true) || nearestEnemy(world, p, p.isMinion ? 500 : 1800, false);
+    // Fair vision: a bot only sees what a player standing there would see on screen.
+    let tgt = null, bd = Infinity;
+    for (const o of world.players.values()) {
+      if (o.dead || o.remove || isAlly(p, o) || !inView(p, o)) continue;
+      const d = Math.hypot(o.x - p.x, o.y - p.y);
+      if (d < bd) { bd = d; tgt = o; }
+    }
     if (owner && tgt && Math.hypot(tgt.x - owner.x, tgt.y - owner.y) > 700) tgt = null;
+    if (tgt) ai.lastSeen = { x: tgt.x, y: tgt.y, t };
+    else if (ai.lastSeen && t - ai.lastSeen.t < 3 && Math.hypot(ai.lastSeen.x - p.x, ai.lastSeen.y - p.y) > 40) {
+      // search where the target was last seen, without seeing it
+      const [mx, my] = steer(world, p, ai.lastSeen.x - p.x, ai.lastSeen.y - p.y);
+      inp.mx = mx; inp.my = my; inp.aim = Math.atan2(my, mx);
+      return;
+    }
 
     if (!tgt) {
       let gx, gy;
