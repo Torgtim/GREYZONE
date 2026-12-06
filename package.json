@@ -1,0 +1,12 @@
+{
+  "name": "greyzone",
+  "version": "1.0.0",
+  "description": "Online black/white/grey top-down fighting game",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js --bots 4 --port 8080"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
