@@ -5,8 +5,8 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { WebSocketServer } = require('ws');
-const D = require('./docs/data.js');
 const S = require('./docs/sim.js');
+const H = require('./docs/host.js');
 
 function arg(name, def) {
   const i = process.argv.indexOf('--' + name);
@@ -22,14 +22,17 @@ const PUBLIC = path.join(__dirname, 'docs');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml' };
 
 const world = S.createWorld({ bots: BOTS });
-const clients = new Set();
-const humans = () => [...clients].filter(c => c.id).length;
+const host = H.createHost(world, {
+  max: MAX, name: NAME,
+  onJoin: p => console.log(`+ ${p.name} joined (${host.humans()}/${MAX})`),
+  onLeave: p => console.log(`- ${p ? p.name : '?'} left`)
+});
 
 const server = http.createServer((req, res) => {
   const url = decodeURIComponent((req.url || '/').split('?')[0]);
   if (url === '/info') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-    res.end(JSON.stringify({ name: NAME, players: humans(), max: MAX, bots: BOTS }));
+    res.end(JSON.stringify({ name: NAME, players: host.humans(), max: MAX, bots: BOTS }));
     return;
   }
   const file = path.normalize(path.join(PUBLIC, url === '/' ? 'index.html' : url));
@@ -43,40 +46,16 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ server, maxPayload: 4096 });
 wss.on('connection', ws => {
-  const c = { ws, id: 0 };
-  clients.add(c);
-  ws.on('message', raw => {
-    let m;
-    try { m = JSON.parse(raw); } catch (e) { return; }
-    if (!m || typeof m !== 'object') return;
-    if (m.t === 'join' && !c.id) {
-      if (humans() >= MAX) { ws.send(JSON.stringify({ t: 'full' })); ws.close(); return; }
-      const name = String(m.name || 'Player').replace(/[^\w\- .]/g, '').trim().slice(0, 16) || 'Player';
-      const p = S.addPlayer(world, { name, loadout: m.loadout });
-      c.id = p.id;
-      ws.send(JSON.stringify({ t: 'welcome', id: p.id, map: world.map, name: NAME }));
-      console.log(`+ ${name} joined (${humans()}/${MAX})`);
-    } else if (!c.id) return;
-    else if (m.t === 'in') S.setInput(world, c.id, m);
-    else if (m.t === 'act') S.act(world, c.id, m.a);
-    else if (m.t === 'lo') S.setLoadout(world, c.id, m.loadout);
-  });
-  ws.on('close', () => {
-    if (c.id) { const p = world.players.get(c.id); console.log(`- ${p ? p.name : c.id} left`); S.removePlayer(world, c.id); }
-    clients.delete(c);
-  });
+  const c = host.connect(s => { if (ws.readyState === 1) ws.send(s); }, () => ws.close());
+  ws.on('message', raw => host.message(c, raw));
+  ws.on('close', () => host.disconnect(c));
   ws.on('error', () => {});
 });
 
 setInterval(() => {
-  if (!humans()) { world.events = []; return; }
+  if (!host.humans()) { world.events = []; return; }
   S.step(world, 1 / TICK);
-  const base = S.snapshot(world);
-  for (const c of clients) {
-    if (!c.id || c.ws.readyState !== 1) continue;
-    base.you = S.you(world, c.id);
-    c.ws.send(JSON.stringify(base));
-  }
+  host.broadcast(world.events);
   world.events = [];
 }, 1000 / TICK);
 

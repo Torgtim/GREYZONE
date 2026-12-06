@@ -41,13 +41,20 @@
 <section class="screen" id="servers">
   <h2>Servers</h2>
   <div class="panel">
-    <div class="row gap"><input id="addr" placeholder="IP:port  e.g. 192.168.1.20:8080" autocapitalize="off" autocorrect="off" spellcheck="false"><button class="primary" id="join">Join</button></div>
+    <h3>Host on this device</h3>
+    <p class="hint">Starts a server right here in the browser, also on a phone. You get a code that friends type in to join. Keep this tab open while you host.</p>
+    <div class="row"><span>Bots</span><div class="stepper"><button data-hstep="-1">−</button><b id="hostBots">5</b><button data-hstep="1">+</button></div></div>
+    <button class="primary wide" id="hostStart">Start server</button>
+  </div>
+  <div class="panel">
+    <h3>Join</h3>
+    <div class="row gap"><input id="addr" placeholder="Code (e.g. K7QX2) or IP:port" autocapitalize="characters" autocorrect="off" spellcheck="false"><button class="primary" id="join">Join</button></div>
     <div class="row gap"><button id="saveAddr">Save</button><button id="refresh">Refresh</button></div>
     <p class="status" id="netStatus"></p>
     <div id="serverList" class="list"></div>
   </div>
   <div class="panel">
-    <h3>Host</h3>
+    <h3>Dedicated server (PC)</h3>
     <p class="hint">Install Node.js, open the GREYZONE folder in a terminal and run <code>npm install</code> once, then <code>npm start</code>. Friends on your network open <code>http://YOUR-IP:8080</code> and join. Options: <code>node server.js --bots 6 --max 16 --port 8080 --name "My server"</code></p>
   </div>
   <button class="back" data-go="home">Back</button>
@@ -101,8 +108,10 @@
 <!-- PAUSE -->
 <section class="screen overlay" id="pause">
   <h2>Paused</h2>
+  <p class="status" id="pauseInfo"></p>
   <div class="menu">
     <button class="primary" id="resume">Resume</button>
+    <button id="copyCode" class="hidden">Copy code</button>
     <button id="pauseSettings">Settings</button>
     <button id="leave">Leave</button>
   </div>
@@ -113,6 +122,7 @@
 
 <script src="data.js"></script>
 <script src="sim.js"></script>
+<script src="host.js"></script>
 <script src="render.js"></script>
 <script src="input.js"></script>
 <script src="main.js"></script>
