@@ -1,7 +1,12 @@
 // GREYZONE - app: menus, equipment, servers, settings, game loop, networking and HUD.
 (function () {
   'use strict';
-  const D = window.GDATA, S = window.GSIM, G = window.GREN, I = window.GIN;
+  const D = window.GDATA, S = window.GSIM, G = window.GREN, I = window.GIN, GH = window.GHOST;
+  // In-browser hosting uses WebRTC through PeerJS (loaded only when needed).
+  const PEER_SRC = window.GZ_PEER_SRC || 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
+  const PEER_PREFIX = 'greyzone-v1-';
+  const PEER_OPTS = window.GZ_PEER_OPTS || {};
+  const HOST_MAX = 7;
   const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
   const settings = I.loadSettings();
   const save = () => I.saveSettings(settings);
@@ -17,6 +22,7 @@
     if (id === 'servers') renderServers();
     if (id === 'settings') renderSettings();
     if (id === 'play') $('#botCount').textContent = settings.bots;
+    if (id === 'servers') $('#hostBots').textContent = settings.bots;
   }
   $$('[data-go]').forEach(b => b.addEventListener('click', () => { if (b.dataset.go === 'settings') settingsReturn = 'home'; show(b.dataset.go); }));
   $('#name').value = settings.name;
@@ -28,6 +34,7 @@
   // ======================= offline setup =======================
   $$('[data-step]').forEach(b => b.addEventListener('click', () => { settings.bots = Math.max(0, Math.min(15, settings.bots + +b.dataset.step)); $('#botCount').textContent = settings.bots; save(); }));
   $('#startOffline').addEventListener('click', () => startOffline(settings.bots));
+  $$('[data-hstep]').forEach(b => b.addEventListener('click', () => { settings.bots = Math.max(0, Math.min(15, settings.bots + +b.dataset.hstep)); $('#hostBots').textContent = settings.bots; save(); }));
 
   // ======================= equipment =======================
   let equipTab = 'guns', selItem = null;
@@ -183,17 +190,20 @@
       if (!e.here) { const x = document.createElement('button'); x.textContent = '×'; x.addEventListener('click', () => { settings.servers = settings.servers.filter(s => s !== e.addr); save(); renderServers(); }); row.appendChild(x); }
       list.appendChild(row);
       const info = row.querySelector('[data-info]');
+      if (isCode(e.addr)) { info.textContent = 'room code'; continue; }
       const ctl = new AbortController(); setTimeout(() => ctl.abort(), 2500);
       fetch(httpBase(e.addr) + '/info', { signal: ctl.signal }).then(r => r.json()).then(i => { info.textContent = `${i.name} · ${i.players}/${i.max} players · ${i.bots} bots`; }).catch(() => { info.textContent = 'offline / unreachable'; });
     }
   }
   $('#refresh').addEventListener('click', renderServers);
   $('#saveAddr').addEventListener('click', () => { const a = $('#addr').value.trim(); if (a && !settings.servers.includes(a)) { settings.servers.push(a); save(); } renderServers(); });
-  $('#join').addEventListener('click', () => joinServer($('#addr').value.trim() || location.host));
+  $('#join').addEventListener('click', () => joinServer($('#addr').value.trim() || (hostedHere ? location.host : '')));
+  $('#hostStart').addEventListener('click', startHost);
+  const isCode = a => /^[A-Za-z0-9]{4,8}$/.test(a.trim());
   function netStatus(t) { $('#netStatus').textContent = t; }
 
   // ======================= game =======================
-  const game = { on: false, mode: null, world: null, me: 0, map: null, ws: null, snaps: [], off: null, you: null, paused: false, acc: 0, last: 0, killfeed: [], cam: { x: 0, y: 0, z: 1 }, sendT: 0, lastView: null };
+  const game = { on: false, mode: null, world: null, me: 0, map: null, link: null, hosting: null, hostEv: [], netAcc: 0, snaps: [], off: null, you: null, paused: false, acc: 0, last: 0, killfeed: [], cam: { x: 0, y: 0, z: 1 }, sendT: 0, lastView: null };
 
   function enterGame() {
     game.on = true; game.paused = false; game.killfeed = []; G.effects.length = 0;
@@ -208,7 +218,8 @@
   }
   function leaveGame(to) {
     game.on = false; I.Input.active = false;
-    if (game.ws) { const w = game.ws; game.ws = null; try { w.close(); } catch (e) { /* closed */ } }
+    if (game.link) { const l = game.link; game.link = null; try { l.close(); } catch (e) { /* closed */ } }
+    if (game.hosting) { const h = game.hosting; game.hosting = null; try { h.peer.destroy(); } catch (e) { /* gone */ } }
     try { if (document.fullscreenElement) document.exitFullscreen(); } catch (e) { /* ignore */ }
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     show(to || 'home');
@@ -224,27 +235,109 @@
     enterGame();
   }
 
+  // ---- connections: one "link" shape ({ send, close, ready }) for WebSocket and WebRTC ----
+  function beginOnline(link) { game.mode = 'online'; game.snaps = []; game.off = null; game.you = null; game.link = link; }
+  function linkClosed(link, msg) {
+    if (game.link !== link) return;
+    game.link = null;
+    if (game.on) leaveGame('servers');
+    netStatus(msg);
+  }
+  function onLinkMessage(data) {
+    let m; try { m = JSON.parse(data); } catch (e) { return; }
+    if (m.t === 'welcome') { game.me = m.id; game.map = m.map; netStatus(''); enterGame(); return; }
+    if (m.t === 'full') { netStatus('Server is full.'); return; }
+    if (m.p) {
+      const now = performance.now() / 1000; m.recv = now;
+      const o = m.t - now; game.off = game.off === null ? o : (o > game.off ? game.off + (o - game.off) * 0.1 : o);
+      game.snaps.push(m); if (game.snaps.length > 40) game.snaps.shift();
+      if (m.you) game.you = m.you;
+      handleEvents(m.ev, now);
+    }
+  }
+  const joinMsg = () => JSON.stringify({ t: 'join', name: settings.name, loadout: settings.loadout });
+
   function joinServer(addr) {
-    if (!addr) { netStatus('Enter an address.'); return; }
+    addr = (addr || '').trim();
+    if (!addr) { netStatus('Enter a code or an address.'); return; }
+    if (isCode(addr)) { joinCode(addr.toUpperCase()); return; }
     let ws;
     try { ws = new WebSocket(wsUrl(addr)); } catch (e) { netStatus('Bad address.'); return; }
     netStatus('Connecting…');
-    game.mode = 'online'; game.snaps = []; game.off = null; game.you = null; game.ws = ws;
-    ws.onopen = () => ws.send(JSON.stringify({ t: 'join', name: settings.name, loadout: settings.loadout }));
-    ws.onmessage = ev => {
-      let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-      if (m.t === 'welcome') { game.me = m.id; game.map = m.map; netStatus(''); enterGame(); return; }
-      if (m.t === 'full') { netStatus('Server is full.'); return; }
-      if (m.p) {
-        const now = performance.now() / 1000; m.recv = now;
-        const o = m.t - now; game.off = game.off === null ? o : (o > game.off ? game.off + (o - game.off) * 0.1 : o);
-        game.snaps.push(m); if (game.snaps.length > 40) game.snaps.shift();
-        if (m.you) game.you = m.you;
-        handleEvents(m.ev, now);
-      }
-    };
-    ws.onclose = () => { if (game.ws === ws) { game.ws = null; if (game.on) leaveGame('servers'); netStatus('Disconnected.'); } };
-    ws.onerror = () => netStatus(location.protocol === 'https:' && !/^wss:/.test(wsUrl(addr)) ? 'Could not connect (https page needs wss://). Open the game from the server address instead.' : 'Could not connect. Check the address and that the server is running.');
+    const link = { send: s => { if (ws.readyState === 1) ws.send(s); }, close: () => ws.close(), ready: () => ws.readyState === 1 };
+    beginOnline(link);
+    ws.onopen = () => link.send(joinMsg());
+    ws.onmessage = ev => onLinkMessage(ev.data);
+    ws.onclose = () => linkClosed(link, 'Disconnected.');
+    ws.onerror = () => netStatus(location.protocol === 'https:' && !/^wss:/.test(wsUrl(addr)) ? 'Could not connect (https page needs wss://). Use a room code, or open the game from the server address.' : 'Could not connect. Check the address and that the server is running.');
+  }
+
+  let peerLib = null;
+  function loadPeer() {
+    if (window.Peer) return Promise.resolve(window.Peer);
+    if (!peerLib) peerLib = new Promise((res, rej) => {
+      const sc = document.createElement('script'); sc.src = PEER_SRC;
+      sc.onload = () => (window.Peer ? res(window.Peer) : rej(new Error('no Peer')));
+      sc.onerror = () => { peerLib = null; rej(new Error('load failed')); };
+      document.head.appendChild(sc);
+    });
+    return peerLib;
+  }
+  const peerFail = () => netStatus('Could not load the online library. Check your internet connection.');
+
+  function joinCode(code) {
+    netStatus(`Connecting to ${code}…`);
+    loadPeer().then(Peer => {
+      const peer = new Peer(PEER_OPTS);
+      let conn = null;
+      const link = { send: s => { if (conn && conn.open) conn.send(s); }, close: () => peer.destroy(), ready: () => !!(conn && conn.open) };
+      beginOnline(link);
+      const timer = setTimeout(() => { if (game.link === link && !game.on) { linkClosed(link, `Could not reach ${code}. The host may be on a network that blocks direct connections.`); peer.destroy(); } }, 15000);
+      peer.on('open', () => {
+        conn = peer.connect(PEER_PREFIX + code, { reliable: true });
+        conn.on('open', () => { clearTimeout(timer); link.send(joinMsg()); });
+        conn.on('data', d => onLinkMessage(d));
+        conn.on('close', () => linkClosed(link, 'The host stopped the server.'));
+      });
+      peer.on('error', e => {
+        clearTimeout(timer);
+        const msg = e.type === 'peer-unavailable' ? `No server with code ${code}.` : `Connection failed (${e.type}).`;
+        if (game.link === link) { linkClosed(link, msg); peer.destroy(); } else netStatus(msg);
+      });
+    }).catch(peerFail);
+  }
+
+  // ---- host a server in this browser ----
+  function makeCode() { const A = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; let c = ''; for (let i = 0; i < 5; i++) c += A[Math.floor(Math.random() * A.length)]; return c; }
+  function startHost() {
+    netStatus('Starting server…');
+    loadPeer().then(Peer => tryHost(Peer, 0)).catch(peerFail);
+  }
+  function tryHost(Peer, attempt) {
+    const code = makeCode();
+    const peer = new Peer(PEER_PREFIX + code, PEER_OPTS);
+    peer.on('open', () => {
+      const world = S.createWorld({ bots: settings.bots });
+      const host = GH.createHost(world, { max: HOST_MAX, name: settings.name + "'s server" });
+      game.mode = 'host'; game.world = world; game.map = world.map;
+      game.me = S.addPlayer(world, { name: settings.name, loadout: settings.loadout }).id;
+      for (let i = 0; i < settings.bots; i++) S.step(world, 0.001);
+      game.acc = 0; game.netAcc = 0; game.hostEv = [];
+      game.hosting = { peer, host, code };
+      peer.on('connection', conn => {
+        const c = host.connect(s => { if (conn.open) conn.send(s); }, () => conn.close());
+        conn.on('data', d => host.message(c, d));
+        conn.on('close', () => host.disconnect(c));
+        conn.on('error', () => host.disconnect(c));
+      });
+      peer.on('disconnected', () => { if (game.hosting && game.hosting.peer === peer && !peer.destroyed) peer.reconnect(); });
+      netStatus('');
+      enterGame();
+    });
+    peer.on('error', e => {
+      if (e.type === 'unavailable-id' && attempt < 3) { peer.destroy(); tryHost(Peer, attempt + 1); return; }
+      if (!game.hosting || game.hosting.peer !== peer) { netStatus(`Could not start the server (${e.type}).`); peer.destroy(); }
+    });
   }
 
   function handleEvents(evs, now) {
@@ -288,22 +381,27 @@
     if (game.paused) { inp.mx = inp.my = 0; inp.fire = false; }
 
     let view;
-    if (game.mode === 'offline') {
+    if (game.mode === 'offline' || game.mode === 'host') {
       const w = game.world;
       S.setInput(w, game.me, inp); acts.forEach(a => S.act(w, game.me, a));
-      if (!game.paused) {
+      if (!game.paused || game.mode === 'host') { // a host keeps the match running for everyone
         game.acc += dt;
         while (game.acc >= 1 / 60) { S.step(w, 1 / 60); game.acc -= 1 / 60; }
       }
       const snap = S.snapshot(w); w.events = [];
       handleEvents(snap.ev, now);
+      if (game.hosting) {
+        for (const e of snap.ev) game.hostEv.push(e);
+        game.netAcc += dt;
+        if (game.netAcc >= 1 / 30) { game.netAcc = 0; game.hosting.host.broadcast(game.hostEv); game.hostEv = []; }
+      }
       game.you = S.you(w, game.me);
       view = { t: snap.t, now, players: snap.p };
     } else {
-      if (game.ws && game.ws.readyState === 1) {
-        acts.forEach(a => game.ws.send(JSON.stringify({ t: 'act', a })));
+      if (game.link && game.link.ready()) {
+        acts.forEach(a => game.link.send(JSON.stringify({ t: 'act', a })));
         game.sendT += dt;
-        if (game.sendT >= 1 / 30) { game.sendT = 0; game.ws.send(JSON.stringify({ t: 'in', mx: +inp.mx.toFixed(2), my: +inp.my.toFixed(2), aim: +inp.aim.toFixed(3), fire: inp.fire })); }
+        if (game.sendT >= 1 / 30) { game.sendT = 0; game.link.send(JSON.stringify({ t: 'in', mx: +inp.mx.toFixed(2), my: +inp.my.toFixed(2), aim: +inp.aim.toFixed(3), fire: inp.fire })); }
       }
       view = onlineView(now);
     }
@@ -323,10 +421,20 @@
   function togglePause() {
     game.paused = !game.paused;
     $('#pause').classList.toggle('on', game.paused);
+    const h = game.hosting;
+    $('#pauseInfo').textContent = h ? `Server code ${h.code} · ${h.host.humans() + 1} players · the match keeps running` : '';
+    $('#copyCode').classList.toggle('hidden', !h);
+    $('#leave').textContent = h ? 'Stop server' : 'Leave';
     if (!game.paused) $$('.screen').forEach(s => s.classList.remove('on'));
   }
   $('#resume').addEventListener('click', togglePause);
-  $('#leave').addEventListener('click', () => { $('#pause').classList.remove('on'); leaveGame(game.mode === 'online' ? 'servers' : 'home'); });
+  $('#copyCode').addEventListener('click', () => {
+    const h = game.hosting; if (!h) return;
+    const b = $('#copyCode');
+    navigator.clipboard.writeText(h.code).then(() => { b.textContent = 'Copied'; }, () => { b.textContent = 'Code: ' + h.code; });
+    setTimeout(() => (b.textContent = 'Copy code'), 1500);
+  });
+  $('#leave').addEventListener('click', () => { $('#pause').classList.remove('on'); leaveGame(game.mode === 'offline' ? 'home' : 'servers'); });
   $('#pauseSettings').addEventListener('click', () => { settingsReturn = 'pause'; $('#pause').classList.remove('on'); show('settings'); });
   // returning from settings into the paused game
   const origShow = show;
@@ -346,6 +454,7 @@
       const mine = view.players.filter(p => !(p.f & 16)).sort((a, b) => b.k - a.k);
       c.textAlign = 'left'; c.fillStyle = '#888'; c.font = '600 11px Helvetica, Arial';
       c.fillText(`K ${me.k}  D ${me.d}  #${mine.findIndex(p => p.i === me.i) + 1}/${mine.length}${game.mode === 'online' ? '  ONLINE' : ''}`, touch ? 64 : 14, 22);
+      if (game.hosting) { c.fillStyle = '#fff'; c.font = '700 13px Helvetica, Arial'; c.fillText(`CODE ${game.hosting.code}`, touch ? 64 : 14, 40); c.fillStyle = '#888'; c.font = '600 11px Helvetica, Arial'; c.fillText(`${game.hosting.host.humans() + 1}/${HOST_MAX + 1} players`, touch ? 64 : 14, 55); }
     }
     // slot bar (PC)
     if (you && !touch) {
@@ -384,7 +493,7 @@
     for (let i = game.killfeed.length - 1; i >= 0; i--) {
       const k = game.killfeed[i]; if (now - k.t > 6) continue;
       c.globalAlpha = Math.min(1, 6 - (now - k.t));
-      const txt = k.a ? `${k.a}  [${k.w}]  ${k.v}` : `${k.v} died`;
+      const txt = k.msg || (k.a ? `${k.a}  [${k.w}]  ${k.v}` : `${k.v} died`);
       const tw = c.measureText(txt).width;
       c.fillStyle = 'rgba(0,0,0,0.55)'; c.fillRect(W - 14 - tw - 8, ky - 13, tw + 12, 18);
       c.fillStyle = '#ddd'; c.fillText(txt, W - 16, ky); ky += 21;
